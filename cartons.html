@@ -398,8 +398,8 @@ select.filter:focus{outline:none;border-color:var(--pitch)}
   </section>
 
   <div class="foot">
-    Données partagées en ligne (base commune), avec copie de secours sur cet appareil. · Version du 27/10/2026 (6) Pensez à <b>Exporter</b> régulièrement pour conserver une sauvegarde.<br>
-    Règles appliquées : 3 jaunes sur 3 matchs différents en 3 mois max → 1 match · Carton rouge → 1 match automatique, puis total fixé par la commission · Commission le jeudi de la semaine qui suit le match · Effet : rouge = lundi suivant le match, cumul de jaunes = lundi suivant la commission.
+    Données partagées en ligne (base commune), avec copie de secours sur cet appareil. · Version du 08/12/2026 (7) Pensez à <b>Exporter</b> régulièrement pour conserver une sauvegarde.<br>
+    Règles appliquées : 3 jaunes sur 3 matchs différents en 3 mois max → 1 match (fenêtre glissante : un jaune de plus de 3 mois ne compte plus) · Carton rouge → 1 match automatique, puis total fixé par la commission · Toute suspension ferme annule les jaunes en cours ; rouge pris avec 2 jaunes en cours → +1 match (art. 1.4) · Jaunes remis à zéro au 1er juillet · Commission le jeudi de la semaine qui suit le match · Effet : rouge = lundi suivant le match, cumul de jaunes = lundi suivant la commission.
   </div>
 </div>
 
@@ -580,17 +580,36 @@ function analyze(){
     const myCards = state.cards.filter(c=>c.playerId===pl.id);
     const yellows = myCards.filter(c=>c.type==='jaune').sort((a,b)=>parseD(a.date)-parseD(b.date));
     const reds = myCards.filter(c=>c.type==='rouge').sort((a,b)=>parseD(a.date)-parseD(b.date));
+    // jaunes et rouges dans l'ordre des matchs (même jour : le jaune avant le rouge)
+    const events = yellows.concat(reds).sort((a,b)=>parseD(a.date)-parseD(b.date) || (a.type==='rouge')-(b.type==='rouge'));
 
-    // --- jaunes : fenêtre GLISSANTE de 3 mois (art. 1.3 du barème disciplinaire) ---
-    // À chaque nouveau jaune, on ne garde que les jaunes non révoqués datant de
-    // 3 mois ou moins (dates des matchs). Quand le 1er jaune dépasse les 3 mois,
-    // il tombe et le 2e prend le relais comme point de départ de la période.
-    // Au SEUIL_JAUNES e -> suspension, et les jaunes de la période sont révoqués.
+    // --- barème disciplinaire, art. 1 ---
+    // 1.3 Fenêtre GLISSANTE de 3 mois : à chaque carton, on ne garde que les jaunes
+    //     non révoqués datant de 3 mois ou moins (dates des matchs). Quand le 1er jaune
+    //     dépasse les 3 mois, il tombe et le 2e prend le relais. Au 3e -> suspension.
+    // 1.4 Toute suspension ferme (cumul de jaunes OU rouge) révoque les jaunes en cours ;
+    //     rouge pris alors que le joueur a déjà 2 jaunes en cours -> +1 match.
+    // 1.5 Changement de saison (1er juillet) : les jaunes de la saison précédente sont révoqués.
     let group = [];           // jaunes non révoqués encore dans la fenêtre
-    const inWindow = (x, ref) => monthsAfter(parseD(x.date), FENETRE_MOIS) >= ref;
-    for(const c of yellows){
+    const seasonStart = d => new Date(d.getMonth()>=6 ? d.getFullYear() : d.getFullYear()-1, 6, 1);
+    const inWindow = (x, ref) => monthsAfter(parseD(x.date), FENETRE_MOIS) >= ref && parseD(x.date) >= seasonStart(ref);
+    for(const c of events){
       const cd = parseD(c.date);
       group = group.filter(x => inWindow(x, cd));  // les jaunes de plus de 3 mois tombent
+      if(c.type==='rouge'){
+        const enCours = group.filter(x => x.date < c.date).length;   // jaunes déjà pris avant ce match
+        const maj = enCours >= SEUIL_JAUNES-1 ? 1 : 0;
+        const id = 'R-'+c.id;
+        const ov = state.overrides[id] || {};
+        suspensions.push({
+          id, playerId:pl.id, type:'rouge', baseMatches:SUSP_ROUGE+maj, majoration:maj,
+          extraMatches: ov.extra||0, served: !!ov.served,
+          triggerDate: c.date, cardIds:[c.id],
+          note: ov.note||'', committeePending: !ov.committeeDone
+        });
+        group = [];   // art. 1.4 : la suspension ferme révoque les jaunes du casier
+        continue;
+      }
       group.push(c);
       if(group.length >= SEUIL_JAUNES){
         const id = 'Y-'+pl.id+'-'+c.id;
@@ -616,18 +635,6 @@ function analyze(){
       windowEndNow = monthsAfter(parseD(group[0].date), FENETRE_MOIS); // date où le plus ancien tombe
     }
 
-    // --- rouges ---
-    for(const r of reds){
-      const id = 'R-'+r.id;
-      const ov = state.overrides[id] || {};
-      suspensions.push({
-        id, playerId:pl.id, type:'rouge', baseMatches:SUSP_ROUGE,
-        extraMatches: ov.extra||0, served: !!ov.served,
-        triggerDate: r.date, cardIds:[r.id],
-        note: ov.note||'', committeePending: !ov.committeeDone
-      });
-    }
-
     perPlayer[pl.id] = {
       yellowsTotal: yellows.length,
       redsTotal: reds.length,
@@ -642,7 +649,7 @@ function analyze(){
   const tStr = todayStr();
   for(const s of suspensions){
     const ov = state.overrides[s.id] || {};
-    const auto = s.type==='rouge' ? SUSP_ROUGE : SUSP_JAUNE;
+    const auto = s.baseMatches;   // rouge : match automatique + majoration art. 1.4 éventuelle
     s.total = ov.committeeTotal>0 ? ov.committeeTotal : auto + (ov.extra||0);
     s.effectDate = ov.effectDate || defaultEffect(s.type, s.triggerDate);
     // Art. 226 RG : la suspension se purge au regard du calendrier de CHAQUE équipe du club
@@ -783,7 +790,7 @@ function suspRow(s){
   const pend = s.type==='rouge' && s.committeePending;
   const status = pend ? '<span class="badge pending">⏳ Commission</span>' : '<span class="badge todo">À purger</span>';
   const motif = s.type==='rouge'
-    ? (pend ? 'Rouge · match auto' : 'Rouge · décision commission')
+    ? (pend ? 'Rouge · match auto' : 'Rouge · décision commission') + (s.majoration ? '<div class="note">+1 match de majoration (2 jaunes en cours, art. 1.4)</div>' : '')
     : `${SEUIL_JAUNES} jaunes · dès le ${fmtD(s.windowStart)}`;
   return `<tr>
     <td><b>#${p?p.num:'?'} ${p?esc(p.name):'—'}</b></td>
@@ -1045,7 +1052,7 @@ function manageSusp(id){
       <div class="note" style="margin-bottom:14px">
         <b style="color:var(--txt);font-size:15px">#${p?p.num:'?'} ${p?esc(p.name):'—'}</b><br>
         ${isRed?'Carton rouge':SEUIL_JAUNES+' cartons jaunes (période ouverte le '+fmtD(s.windowStart)+')'} · le ${fmtD(s.triggerDate)}<br>
-        ${isRed?'Match automatique : <b>1 match</b>, à partir du lundi suivant le match. Commission prévue le '+fmtD(commissionDate(s.triggerDate))+'.':'Sanction de référence : <b>1 match</b> (barème, art. 1.3). Commission prévue le '+fmtD(commissionDate(s.triggerDate))+', effet le lundi suivant.'}
+        ${isRed?'Match automatique : <b>1 match</b>, à partir du lundi suivant le match.'+(s.majoration?' <b style="color:var(--yellow)">+1 match de majoration</b> : le joueur avait déjà 2 jaunes en cours (barème, art. 1.4).':'')+' Commission prévue le '+fmtD(commissionDate(s.triggerDate))+'.':'Sanction de référence : <b>1 match</b> (barème, art. 1.3). Commission prévue le '+fmtD(commissionDate(s.triggerDate))+', effet le lundi suivant.'}
       </div>
       ${isRed?`
       <div class="fld">
